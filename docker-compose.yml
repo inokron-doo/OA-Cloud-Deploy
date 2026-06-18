@@ -1,0 +1,272 @@
+# SFS SmartFeed — full stack orchestration.
+#
+# Boot order (enforced by depends_on + healthchecks):
+#   postgres (healthy)
+#     → farm-calendar  (Django migrate + initial_setup create all Django tables)
+#         → backend-migrate  (alembic upgrade head; one-shot, exits 0)
+#             → backend, prediction, iot-ingest
+#   weather + weather-mongo come up independently (pure HTTP dependency of the backend).
+#
+# Dockerfiles live in the app repos; this file builds them via relative paths
+# (../OA-Cloud-Backend) and pulls the farm-calendar + weather images unchanged.
+
+services:
+
+  # ── Shared database (self-hosted; replaces the old Neon cloud DB) ──────────
+  postgres:
+    # TimescaleDB (Postgres 16 + timescaledb): migration 001 creates the
+    # timescaledb extension and a telemetry_readings hypertable. Plain
+    # postgres lacks the extension and the initial migration fails.
+    image: timescale/timescaledb:latest-pg16
+    container_name: inokron_postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # ── Farm Calendar (stock upstream image — no fork, no build) ──────────────
+  # Its entrypoint runs spectacular → service_registration (no-ops without a
+  # gatekeeper) → initial_setup (migrate + collectstatic + seed "Feeding") →
+  # waitress. When its port answers, all Django tables exist.
+  farm-calendar:
+    image: ghcr.io/openagri-eu/openagri-farmcalendar:latest
+    container_name: inokron_farm_calendar
+    command: /var/www/entrypoint.sh   # image ships no default CMD
+    # No host port: reached internally as farm-calendar:8002. The host-facing
+    # :8002 is published by calendar-proxy (which fixes the Referrer-Policy header
+    # so OSM map tiles load). Stock image stays unchanged.
+    expose:
+      - "8002"
+    environment:
+      APP_PORT: 8002
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      JWT_SIGNING_KEY: ${JWT_SECRET_KEY}     # MUST equal the backend's JWT_SECRET_KEY
+      JWT_COOKIE_NAME: OpenAgriAuth
+      LOGGING_LEVEL: ${LOGGING_LEVEL:-INFO}
+      GATEKEEPER_LOGIN_URL: ""               # empty → gatekeeper disabled, cookie auth accepted
+      EXTRA_ALLOWED_HOSTS: ${EXTRA_ALLOWED_HOSTS:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # port-open ⇒ waitress is up ⇒ initial_setup (migrate + seed) finished
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('localhost',8002),2).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
+    restart: unless-stopped
+
+  # ── Calendar Referrer-Policy proxy ────────────────────────────────────────
+  # Publishes the host-facing :8002 and forwards to the stock farm-calendar 1:1,
+  # only rewriting the Referrer-Policy header so OpenStreetMap map tiles load
+  # (the calendar's default `same-origin` policy strips the Referer -> OSM 403).
+  calendar-proxy:
+    image: nginx:alpine
+    container_name: inokron_calendar_proxy
+    ports:
+      - "8002:8002"
+    volumes:
+      # :Z relabels for SELinux (Fedora/RHEL) so the container can read the mount.
+      - ./calendar-proxy.conf:/etc/nginx/conf.d/default.conf:ro,Z
+    depends_on:
+      farm-calendar:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Backend schema migration (one-shot; exits 0) ──────────────────────────
+  # Waits for farm-calendar because migration 003 puts a FK onto Django's auth_user.
+  backend-migrate:
+    build:
+      context: ../OA-Cloud-Backend
+    image: inokron-backend:latest
+    container_name: inokron_backend_migrate
+    command: alembic upgrade head
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    depends_on:
+      farm-calendar:
+        condition: service_healthy
+    restart: "no"
+
+  # ── Backend API ───────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ../OA-Cloud-Backend
+    image: inokron-backend:latest      # same image as backend-migrate (built once, reused)
+    container_name: inokron_backend
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}              # MUST equal farm-calendar's JWT_SIGNING_KEY
+      # Browser-AND-server reachable host:port for the calendar (see README — not localhost,
+      # not the docker service name). Used for the SSO redirect and the server-side proxy.
+      FARM_CALENDAR_URL: http://${PUBLIC_HOST}:8002
+      PREDICTION_SERVICE_URL: http://prediction:8015
+      PREDICTION_SERVICE_API_KEY: ${PREDICTION_SERVICE_API_KEY}
+      # Weather (in-stack OpenAGRI service, reached over HTTP at :8004; auth with test/test)
+      WEATHER_SERVICE_URL: http://weather:8004
+      WEATHER_SERVICE_USERNAME: ${WEATHER_SERVICE_USERNAME:-test}
+      WEATHER_SERVICE_PASSWORD: ${WEATHER_SERVICE_PASSWORD:-test}
+      # Email / SMTP (alerts + password resets)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      # MooHero (leave blank to disable)
+      MOOHERO_CLIENT_ID: ${MOOHERO_CLIENT_ID:-}
+      MOOHERO_CLIENT_SECRET: ${MOOHERO_CLIENT_SECRET:-}
+      MOOHERO_SYNC_INTERVAL_HOURS: ${MOOHERO_SYNC_INTERVAL_HOURS:-24}
+      # Alert / feed / weather tuning (sensible defaults)
+      ALERT_CHECK_INTERVAL_MINUTES: ${ALERT_CHECK_INTERVAL_MINUTES:-15}
+      ALERT_COOLDOWN_HOURS: ${ALERT_COOLDOWN_HOURS:-6}
+      ALERT_EXPIRY_HOURS: ${ALERT_EXPIRY_HOURS:-48}
+      ALERT_TIMEZONE: ${ALERT_TIMEZONE:-UTC}
+      ALERT_ADMIN_EMAIL: ${ALERT_ADMIN_EMAIL:-}
+      LOW_FEED_THRESHOLD_PERCENT: ${LOW_FEED_THRESHOLD_PERCENT:-20}
+      FEEDING_EVENT_GENERATION_DAY: ${FEEDING_EVENT_GENERATION_DAY:-6}
+      FEEDING_EVENT_GENERATION_HOUR: ${FEEDING_EVENT_GENERATION_HOUR:-0}
+      FEEDING_EVENT_LOOKAHEAD_DAYS: ${FEEDING_EVENT_LOOKAHEAD_DAYS:-7}
+      FORECAST_INTERVAL_MINUTES: ${FORECAST_INTERVAL_MINUTES:-720}
+      CURRENT_WEATHER_INTERVAL_MINUTES: ${CURRENT_WEATHER_INTERVAL_MINUTES:-30}
+      HEAT_STRESS_THI_THRESHOLD: ${HEAT_STRESS_THI_THRESHOLD:-72}
+      SEVERE_HEAT_THI_THRESHOLD: ${SEVERE_HEAT_THI_THRESHOLD:-80}
+      PREDICTION_CONFIDENCE_THRESHOLD: ${PREDICTION_CONFIDENCE_THRESHOLD:-80}
+      FRONTEND_URL: ${FRONTEND_URL:-http://${PUBLIC_HOST}}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── Prediction service (feed-level forecasting) ───────────────────────────
+  prediction:
+    build:
+      context: ../OA-Cloud-Backend/prediction_service
+    image: inokron-prediction:latest
+    container_name: inokron_prediction
+    ports:
+      - "8015:8015"     # internal-facing; published only for verification/debug
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      PREDICTION_SERVICE_API_KEY: ${PREDICTION_SERVICE_API_KEY}
+      PREDICTION_SERVICE_NAME: feed-prediction-service
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── IoT Ingest worker (Azure IoT Hub → telemetry tables; no HTTP port) ────
+  # The data source for feed monitoring/prediction. Requires IOT_HUB_CONNECTION_STRING;
+  # without it the worker exits/restarts (the rest of the stack still runs).
+  iot-ingest:
+    build:
+      context: ../OA-Cloud-Backend
+    image: inokron-backend:latest      # same image as backend, different command
+    container_name: inokron_iot_ingest
+    command: python scripts/iot_ingest.py
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      IOT_HUB_CONNECTION_STRING: ${IOT_HUB_CONNECTION_STRING:-}
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── Weather service (stock OpenAGRI image + its own MongoDB) ──────────────
+  # Definition lifted from the OpenAGRI bootstrap-deployment, trimmed of the
+  # gatekeeper coupling we don't use. The backend authenticates with the
+  # image's built-in test/test account at POST /api/v1/auth/token.
+  weather:
+    image: ghcr.io/openagri-eu/openagri-weatherservice:latest
+    container_name: inokron_weather
+    environment:
+      LOGGING_LEVEL: ${LOGGING_LEVEL:-INFO}
+      JWT_KEY: ${WEATHER_JWT_KEY}
+      ALGORITHM: HS256
+      CRYPT_CONTEXT_SCHEME: bcrypt
+      ACCESS_TOKEN_EXPIRE_MINUTES: 240
+      WEATHER_SRV_PORT: 8004
+      WEATHER_SRV_HOSTNAME: weather
+      WEATHER_SRV_DATABASE_URI: mongodb://${WEATHER_MONGO_USER:-root}:${WEATHER_MONGO_PASSWORD:-root}@weather-mongo:27017
+      WEATHER_SRV_DATABASE_NAME: openagridb
+      WEATHER_SRV_OPENWEATHERMAP_API_KEY: ${OPENWEATHER_API_KEY}
+      EXTRA_ALLOWED_HOSTS: "*"
+      DISABLE_AUTH: "false"
+    volumes:
+      - weather_data:/data
+    depends_on:
+      weather-mongo:
+        condition: service_healthy
+    restart: unless-stopped
+
+  weather-mongo:
+    image: mongo:4
+    container_name: inokron_weather_mongo
+    command: mongod
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${WEATHER_MONGO_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${WEATHER_MONGO_PASSWORD:-root}
+      MONGO_INITDB_DATABASE: openagridb
+    volumes:
+      - weather_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongo", "--eval", "db.runCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # ── Frontend (Vite SPA) + reverse proxy ───────────────────────────────────
+  # nginx serves the built SPA and proxies /api -> backend on ONE origin (no
+  # CORS). The farm-calendar is NOT proxied (stock image has no path-prefix
+  # support); the SPA reaches it directly at http://${PUBLIC_HOST}:8002 — same
+  # hostname => same-site, so the OpenAgriAuth SSO cookie works in the iframe.
+  frontend:
+    build:
+      context: ../OA-Cloud-Frontend
+    image: inokron-frontend:latest
+    container_name: inokron_frontend
+    ports:
+      - "${FRONTEND_PORT:-80}:80"
+    # No env needed: API_URL and FARM_CALENDAR_URL default to relative same-origin
+    # paths (/api and /api/farm-calendar/) that the proxy forwards to the backend.
+    # The backend then redirects the browser to its own FARM_CALENDAR_URL
+    # (http://${PUBLIC_HOST}:8002) for the calendar post_auth/SSO step.
+    depends_on:
+      backend:
+        condition: service_started
+      farm-calendar:
+        condition: service_healthy
+    healthcheck:
+      # 127.0.0.1, not localhost: nginx listens on IPv4 only, but localhost
+      # resolves to ::1 (IPv6) first in this image -> false "unhealthy".
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  weather_mongo_data:
+  weather_data:
