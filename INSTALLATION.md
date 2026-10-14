@@ -50,7 +50,7 @@ For a first-time install, follow the guide in this order:
 
 ### 2.3 Optional integrations
 
-- SMTP account for email alerts and password-reset links.
+- SMTP account for email alerts.
 - MooHero API client credentials for animal-health sync.
 
 ---
@@ -194,6 +194,7 @@ the placeholders with real values.
 | `JWT_SECRET_KEY` | Shared signing key for backend-calendar SSO. The calendar reads it as `JWT_SIGNING_KEY`. |
 | `DJANGO_SECRET_KEY` | Django secret for the Farm Calendar service. |
 | `PUBLIC_HOST` | Hostname or IP that both the browser and the backend container use to reach the calendar. |
+| `ADMIN_USERNAME` / `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Admin account created on first boot. Compose refuses to start without them. See [Users](#users). |
 
 ### 5.2 Required for real data or feature-specific behavior
 
@@ -201,13 +202,14 @@ the placeholders with real values.
 |---|---|
 | `IOT_HUB_CONNECTION_STRING` | Feed telemetry ingestion from Azure IoT Hub. Without it, the stack starts but receives no feed telemetry. |
 | `OPENWEATHER_API_KEY` | Weather and heat-stress data. |
-| `SMTP_*` | Email alerts and password-reset links. Leave blank to disable email. |
+| `SMTP_*` | Email alerts. Leave blank to disable email. |
+| `ALERT_ADMIN_EMAIL` | Alert email recipients, comma-separated. Blank sends alerts to `ADMIN_EMAIL`. |
 | `MOOHERO_CLIENT_ID` / `MOOHERO_CLIENT_SECRET` | MooHero synchronization. Leave blank to disable it. |
 
 ### 5.3 Other variables with sensible defaults
 
 You can usually keep the defaults in `.env.example` for these unless your environment
-requires a change: `POSTGRES_DB`, `POSTGRES_USER`, `FRONTEND_PORT`, `FRONTEND_URL`,
+requires a change: `POSTGRES_DB`, `POSTGRES_USER`, `FRONTEND_PORT`,
 `WEATHER_JWT_KEY`, `WEATHER_MONGO_USER`, `WEATHER_MONGO_PASSWORD`, plus the commented
 alert and forecast tuning values.
 
@@ -243,6 +245,7 @@ Generate these yourself with strong random values:
 - `POSTGRES_PASSWORD`
 - `JWT_SECRET_KEY`
 - `DJANGO_SECRET_KEY`
+- `ADMIN_PASSWORD`
 - `WEATHER_JWT_KEY`
 - Mongo passwords
 
@@ -285,6 +288,11 @@ WEATHER_JWT_KEY=weather-only-random-value
 WEATHER_MONGO_USER=root
 WEATHER_MONGO_PASSWORD=change-me-mongo
 
+# Admin account (created on first boot)
+ADMIN_USERNAME=admin
+ADMIN_EMAIL=you@farm.example.com
+ADMIN_PASSWORD=strong-admin-password
+
 # Frontend
 FRONTEND_PORT=80
 
@@ -324,9 +332,10 @@ On first boot, the services come up in this order automatically:
 
 1. Postgres
 2. Farm Calendar, which creates its Django tables
-3. `backend-migrate`, which runs migrations once and exits
-4. Backend, prediction, and `iot-ingest`
-5. Weather and Mongo alongside the rest
+3. `fc-createsuperuser`, which creates the admin account once and exits
+4. `backend-migrate`, which runs migrations once and exits
+5. Backend, prediction, and `iot-ingest`
+6. Weather and Mongo alongside the rest
 
 ### Service URLs once running
 
@@ -337,6 +346,19 @@ On first boot, the services come up in this order automatically:
 | API docs | `http://<PUBLIC_HOST>:8080/api/docs` |
 | Farm Calendar | `http://<PUBLIC_HOST>:8002` |
 | Prediction health | `http://<PUBLIC_HOST>:8015/health` |
+
+### Users
+
+There is no self-registration. Log in to the web app with `ADMIN_USERNAME` and
+`ADMIN_PASSWORD` from `.env`.
+
+Users are managed in Farm Calendar's Django admin at `http://<PUBLIC_HOST>:8002/admin/`.
+Log in there as the admin, then go to Users to add a user or change a password. Both
+services share the same user table, so a user added there can log in to the web app
+and the calendar. Only superusers can open `/admin/`.
+
+Changing `ADMIN_*` in `.env` after the first boot does not change the existing account;
+change it in `/admin/` instead.
 
 ---
 
@@ -358,6 +380,7 @@ The full `docker compose up` stack includes these services:
 | `postgres` | `timescale/timescaledb` (pg16) | internal `:5432` | Shared database with hypertables for telemetry. |
 | `farm-calendar` | `ghcr.io/openagri-eu/openagri-farmcalendar` | `:8002` | Upstream OpenAgri Farm Calendar. |
 | `calendar-proxy` | `nginx` | `:8002` | Referrer-policy proxy so calendar map tiles load correctly. |
+| `fc-createsuperuser` | `ghcr.io/openagri-eu/openagri-farmcalendar` | one-shot | Creates the admin account from `ADMIN_*` on first boot, then exits. |
 | `backend-migrate` | built from `../OA-Cloud-Backend` | one-shot | Runs database migrations once on startup, then exits. |
 | `backend` | built from `../OA-Cloud-Backend` | `:8080` | Main REST API. |
 | `prediction` | built from `../OA-Cloud-Backend/prediction_service` | `:8015` | Feed-level forecasting. |

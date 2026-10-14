@@ -39,8 +39,12 @@ docker compose up --build
 ```
 
 First boot orders itself automatically: Postgres → Farm Calendar (creates all
-Django tables) → one-shot `backend-migrate` (Alembic) → backend / prediction /
-iot-ingest. Weather + its Mongo come up alongside.
+Django tables) → one-shot `fc-createsuperuser` (admin account) and
+`backend-migrate` (Alembic) → backend / prediction / iot-ingest. Weather + its
+Mongo come up alongside.
+
+There is no self-registration. Log in with `ADMIN_USERNAME` / `ADMIN_PASSWORD`;
+add users and reset passwords in Farm Calendar `/admin/`.
 
 ## Service URLs (once running)
 
@@ -63,6 +67,7 @@ Required before anything works:
 | `JWT_SECRET_KEY`     | Must be identical on backend and calendar — that's how calendar SSO works. |
 | `DJANGO_SECRET_KEY`  | Farm calendar's Django secret. |
 | `PUBLIC_HOST`        | Host address browsers and the backend container use to reach the calendar (see warning below). |
+| `ADMIN_USERNAME/EMAIL/PASSWORD` | Admin account created on first boot (web app + Farm Calendar `/admin/`). |
 
 Required for specific features (leave blank to disable that feature):
 
@@ -70,7 +75,7 @@ Required for specific features (leave blank to disable that feature):
 |---------------------------|---------|
 | `IOT_HUB_CONNECTION_STRING` | Feed telemetry ingestion from Azure IoT Hub. **Without it there is no feed data** — the core data source. |
 | `OPENWEATHER_API_KEY`     | Weather + heat-stress (THI) data. |
-| `SMTP_*`                  | Email alerts and password-reset links. |
+| `SMTP_*`                  | Email alerts (to `ALERT_ADMIN_EMAIL`, or `ADMIN_EMAIL` if blank). |
 | `MOOHERO_CLIENT_ID/SECRET`| Animal health/heat sync from MooHero. |
 
 Full variable-by-variable detail, including the Azure IoT Hub setup, is in

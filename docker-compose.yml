@@ -3,6 +3,7 @@
 # Boot order (enforced by depends_on + healthchecks):
 #   postgres (healthy)
 #     → farm-calendar  (Django migrate + initial_setup create all Django tables)
+#         → fc-createsuperuser  (admin account from ADMIN_*; one-shot, exits 0)
 #         → backend-migrate  (alembic upgrade head; one-shot, exits 0)
 #             → backend, prediction, iot-ingest
 #   weather + weather-mongo come up independently (pure HTTP dependency of the backend).
@@ -87,6 +88,40 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ── Bootstrap admin account (one-shot; exits 0) ──────────────────────────
+  # Creates the single superuser in the shared auth_user table via Django's
+  # createsuperuser --noinput. If the user already exists, Django prints a
+  # CommandError and exits non-zero — the `|| true` makes the step idempotent
+  # so re-runs (e.g. docker compose up after the first boot) don't fail.
+  # Because `|| true` also hides other errors, the ADMIN_* vars are required
+  # (`:?`): compose refuses to start without them instead of booting a stack
+  # nobody can log in to.
+  # This account works in both Farm Calendar /admin/ AND the SFS login, because
+  # both services share the same auth_user table and the same JWT_SIGNING_KEY.
+  fc-createsuperuser:
+    image: ghcr.io/openagri-eu/openagri-farmcalendar:latest
+    container_name: inokron_fc_createsuperuser
+    working_dir: /var/www
+    command: >
+      sh -c "python3 manage.py createsuperuser --noinput || true"
+    environment:
+      DJANGO_SUPERUSER_USERNAME: ${ADMIN_USERNAME:?set ADMIN_USERNAME in .env}
+      DJANGO_SUPERUSER_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL in .env}
+      DJANGO_SUPERUSER_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      JWT_SIGNING_KEY: ${JWT_SECRET_KEY}
+      JWT_COOKIE_NAME: OpenAgriAuth
+      GATEKEEPER_LOGIN_URL: ""
+    depends_on:
+      farm-calendar:
+        condition: service_healthy
+    restart: "no"
+
   # ── Backend schema migration (one-shot; exits 0) ──────────────────────────
   # Waits for farm-calendar because migration 003 puts a FK onto Django's auth_user.
   backend-migrate:
@@ -122,7 +157,7 @@ services:
       WEATHER_SERVICE_URL: http://weather:8004
       WEATHER_SERVICE_USERNAME: ${WEATHER_SERVICE_USERNAME:-test}
       WEATHER_SERVICE_PASSWORD: ${WEATHER_SERVICE_PASSWORD:-test}
-      # Email / SMTP (alerts + password resets)
+      # Email / SMTP (alert emails)
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
@@ -139,7 +174,7 @@ services:
       ALERT_COOLDOWN_HOURS: ${ALERT_COOLDOWN_HOURS:-6}
       ALERT_EXPIRY_HOURS: ${ALERT_EXPIRY_HOURS:-48}
       ALERT_TIMEZONE: ${ALERT_TIMEZONE:-UTC}
-      ALERT_ADMIN_EMAIL: ${ALERT_ADMIN_EMAIL:-}
+      ALERT_ADMIN_EMAIL: ${ALERT_ADMIN_EMAIL:-}     # blank → backend falls back to ADMIN_EMAIL
       LOW_FEED_THRESHOLD_PERCENT: ${LOW_FEED_THRESHOLD_PERCENT:-20}
       FEEDING_EVENT_GENERATION_DAY: ${FEEDING_EVENT_GENERATION_DAY:-6}
       FEEDING_EVENT_GENERATION_HOUR: ${FEEDING_EVENT_GENERATION_HOUR:-0}
@@ -149,7 +184,6 @@ services:
       HEAT_STRESS_THI_THRESHOLD: ${HEAT_STRESS_THI_THRESHOLD:-72}
       SEVERE_HEAT_THI_THRESHOLD: ${SEVERE_HEAT_THI_THRESHOLD:-80}
       PREDICTION_CONFIDENCE_THRESHOLD: ${PREDICTION_CONFIDENCE_THRESHOLD:-80}
-      FRONTEND_URL: ${FRONTEND_URL:-http://${PUBLIC_HOST}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
     depends_on:
       backend-migrate:

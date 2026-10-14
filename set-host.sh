@@ -2,7 +2,7 @@
 # Re-point the stack at this machine's current LAN IP after a network change.
 #
 # Only PUBLIC_HOST is IP-dependent (the backend uses it for the browser SSO
-# redirect to the calendar and for password-reset links). The SPA uses relative
+# redirect to the calendar). The SPA uses relative
 # paths and EXTRA_ALLOWED_HOSTS is "*", so nothing else needs touching.
 #
 # Usage:  ./set-host.sh            # auto-detect IP
